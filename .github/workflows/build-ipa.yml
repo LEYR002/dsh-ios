@@ -4,36 +4,134 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
-    runs-on: macos-latest
+  rootfs:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build Alpine + Node 22 + dsh rootfs (native arm64)
+        run: |
+          set -euo pipefail
+          ROOT="$PWD"
+          WORK="$ROOT/build/rootfs-work"
+          ROOTFS="$WORK/rootfs"
+          OUT="$ROOT/build/root.tar.gz"
+          ALPINE_VER=3.21
+          ALPINE_TARBALL="alpine-minirootfs-${ALPINE_VER}.0-aarch64.tar.gz"
+          ALPINE_URL="https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VER}/releases/aarch64/${ALPINE_TARBALL}"
+
+          mkdir -p "$WORK" "$ROOTFS" "$ROOT/build"
+
+          curl -fsSL -o "$WORK/$ALPINE_TARBALL" "$ALPINE_URL"
+          sudo tar -xzf "$WORK/$ALPINE_TARBALL" -C "$ROOTFS"
+
+          # Stage linux/arm64/musl node_modules on host
+          mkdir -p "$WORK/stage"
+          cp "$ROOT/rootfs/staging/package.json" "$WORK/stage/"
+          [ -f "$ROOT/rootfs/staging/package-lock.json" ] && cp "$ROOT/rootfs/staging/package-lock.json" "$WORK/stage/"
+          ( cd "$WORK/stage" && npm ci --os=linux --cpu=arm64 --libc=musl --ignore-scripts --no-audit --no-fund )
+
+          # Prepare payload files inside rootfs
+          sudo mkdir -p "$ROOTFS/usr/local/lib" "$ROOTFS/lib" "$ROOTFS/ish"
+          sudo rm -rf "$ROOTFS/usr/local/lib/node_modules"
+          sudo mv "$WORK/stage/node_modules" "$ROOTFS/usr/local/lib/node_modules"
+          sudo rm -rf \
+            "$ROOTFS/usr/local/lib/node_modules/@img/sharp-linux-arm64" \
+            "$ROOTFS/usr/local/lib/node_modules/@img/sharp-libvips-linux-arm64" \
+            "$ROOTFS/usr/local/lib/node_modules/@img/sharp-wasm32"
+          sudo cp "$ROOT"/ish-arm64/app/RootfsPatch.bundle/files/lib/*.js "$ROOTFS/lib/"
+          overlay_ver=$(python3 -c "import plistlib; print(plistlib.load(open('$ROOT/ish-arm64/app/RootfsPatch.bundle/manifest.plist', 'rb'))['version'])")
+          printf '%s\n' "$overlay_ver" | sudo tee "$ROOTFS/ish/overlay-version" >/dev/null
+          sudo cp -a "$ROOT/rootfs/overlay/." "$ROOTFS/"
+          sudo chown -R 0:0 "$ROOTFS/usr/local" "$ROOTFS/lib" "$ROOTFS/ish"
+
+          cleanup() {
+            sudo umount "$ROOTFS/proc" 2>/dev/null || true
+            sudo umount "$ROOTFS/dev" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          sudo mount --bind /dev "$ROOTFS/dev"
+          sudo mount -t proc proc "$ROOTFS/proc"
+
+          sudo chroot "$ROOTFS" /bin/sh -euo pipefail <<'EOF'
+          export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          export HOME=/root
+          printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > /etc/resolv.conf
+          apk update >/dev/null
+          apk add --no-progress nodejs npm nodejs-dev python3 make g++ bash git curl openssh-client ca-certificates
+          chmod +x /usr/local/bin/* /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js
+          ln -sf ../lib/node_modules/@deepseek-ai/dsh/lib/bin.js /usr/local/bin/dsh
+          cd /usr/local/lib/node_modules/node-pty
+          rm -rf build prebuilds
+          npx --yes node-gyp rebuild --nodedir=/usr
+          test -f build/Release/pty.node
+          node --expose-internals /usr/local/lib/node_modules/@deepseek-ai/dsh/lib/bin.js --profile web --dump-config >/dev/null
+          install -m 0644 /usr/local/share/dsh/cordis.patch.yml /root/.dsh/profiles/web/cordis.patch.yml
+          install -m 0644 /usr/local/share/dsh/home.patch.yml /root/.dsh/cordis.patch.yml
+          mkdir -p /root/workspace
+          apk del --no-progress nodejs-dev python3 make g++ >/dev/null 2>&1 || true
+          apk add --no-progress libstdc++ libgcc >/dev/null
+          rm -rf /root/.npm /root/.cache /var/cache/apk/* /tmp/* /usr/local/lib/node_modules/node-pty/build/Release/obj.target
+          echo "guest node: $(node -v), dsh: $(dsh --version)"
+          EOF
+
+          cleanup
+          trap - EXIT
+
+          sudo tar -czf "$OUT" -C "$ROOTFS" .
+          sudo chown "$USER:$USER" "$OUT"
+          ls -lh "$OUT"
+
+      - name: Upload rootfs tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: rootfs-tarball
+          path: build/root.tar.gz
+
+  build-ipa:
+    needs: rootfs
+    runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Download rootfs tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: rootfs-tarball
+          path: build
+
       - name: Install build dependencies
         run: |
           brew install meson ninja lld
-          echo "/opt/homebrew/opt/lld/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          BREW_PREFIX="$(brew --prefix)"
+          LLD_PREFIX="$(brew --prefix lld)"
+          ln -sf "$LLD_PREFIX/bin/ld.lld" "$BREW_PREFIX/bin/ld.lld"
+          echo "$LLD_PREFIX/bin" >> "$GITHUB_PATH"
+          echo "$BREW_PREFIX/bin" >> "$GITHUB_PATH"
           gem install xcodeproj --no-document || sudo gem install xcodeproj --no-document
 
-      - name: Check toolchain
+      - name: Verify toolchain & VDSO cross-linker
         run: |
-          which ld.lld meson ninja node npm xcodebuild
-          node -v
+          ls -lh build/root.tar.gz
+          which ld.lld meson ninja xcodebuild
           xcodebuild -version
-
-      - name: Build emulator & rootfs
-        run: |
-          make emulator
-          make rootfs
+          ish-arm64/vdso/arm64/check-cc-arm64.sh "$(which clang)"
 
       - name: Generate Xcode project
         run: |
           make project
 
-      - name: Build unsigned DSH.app
+      - name: Build unsigned DSH.app (iOS arm64)
         run: |
           xcodebuild \
             -project DSH.xcodeproj \
@@ -51,8 +149,10 @@ jobs:
         run: |
           mkdir -p build/Payload
           cp -R build/DerivedData/Build/Products/Release-iphoneos/DSH.app build/Payload/
+          ls -lh build/Payload/DSH.app/root.tar.gz
           cd build
           zip -r -y DSH-unsigned.ipa Payload
+          ls -lh DSH-unsigned.ipa
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
